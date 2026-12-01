@@ -188,3 +188,67 @@ def test_missing_and_run_outcomes(env):
     gl.diffs[(1, 2)] = [diff("src/b.py", "@@ -1 +1 @@\n-p\n+changed\n")]
     run = Estimator(cfg, an.db, gl, FakeLLM(["not json", "still not json"])).run([(1, 2)])
     assert run.new == 0 and len(run.failed) == 1
+
+
+RENAME_DIFF = "@@ -1,3 +1,3 @@ class Orders:\n" + "".join(
+    f"-    v{i} = calcSum(items{i})\n" for i in range(5)) + "".join(
+    f"+    v{i} = computeSum(items{i})\n" for i in range(5)) + "+    extra = 1\n"
+
+
+def test_mechanical_flag_pipeline_and_outdated(env, monkeypatch):
+    from mrstat import diffprep
+    from mrstat.estimate import outdated_reasons
+
+    cfg, an, gl = env
+    gl.add_mr(1, 2, [commit("b1", "Bob", "bob@corp", "2026-01-06T09:00:00Z")], title="APP-1 rename",
+              merged_at="2026-01-07T10:00:00Z")
+    gl.diffs[(1, 2)] = [diff("src/orders.py", RENAME_DIFF)]
+    an.analyze_mr("grp/app", 2)
+    est = Estimator(cfg, an.db, gl, FakeLLM([GOOD, GOOD, GOOD]))
+
+    prep = est.prepare(1, 2)
+    assert prep.mechanical and prep.stats.raw == 11 and prep.stats.shown == 1
+    assert prep.pipeline == {"renames": 1}
+    text = "\n".join(m["content"] for m in prep.final_messages())
+    assert "only rename: calcSum -> computeSum" in text and "mechanical refactoring" in text
+
+    r1, r2 = est.estimate(1, 1), est.estimate(1, 2)
+    assert r2["mechanical"] == 1 and json.loads(r2["pipeline"]) == prep.pipeline
+    assert r1["mechanical"] == 0 and "renames" not in json.loads(r1["pipeline"])
+
+    # nothing changed -> nothing outdated
+    assert est.outdated() == ([], [])
+
+    # a version bump alone doesn't change any input -> nothing to redo
+    monkeypatch.setitem(diffprep.HEURISTICS, "renames", 2)
+    assert est.outdated() == ([], [])
+
+    # changed rename behaviour only affects the MR it applied to; the reason names it
+    monkeypatch.setattr(diffprep, "_NOT_RENAME", diffprep._NOT_RENAME | {"calcSum"})
+    found, failed = est.outdated()
+    assert failed == [] and found == [(1, 2, ["renames no longer applies"])]
+    run = est.run([(pid, iid) for pid, iid, _ in found])
+    assert run.new == 1 and est.outdated() == ([], [])
+
+    # version recorded per row: a later behaviour change with a bump shows the step
+    monkeypatch.setattr(diffprep, "_NOT_RENAME", diffprep._NOT_RENAME - {"calcSum"})
+    with an.db.connect() as conn:  # pretend MR 2's estimate was made with renames v1
+        conn.execute("UPDATE llm_estimates SET pipeline=? WHERE iid=2",
+                     (json.dumps({"renames": 1}),))
+    monkeypatch.setitem(diffprep.HEURISTICS, "renames", 3)
+    found, _ = est.outdated()
+    assert found == [(1, 2, ["renames v1 -> v3"])]
+
+    # rows from before the tracking
+    assert outdated_reasons({"prompt_version": "v2", "pipeline": None}, prep) == [
+        "prompt v2 -> v3", "estimated before heuristics were recorded"]
+
+
+def test_hash_covers_system_prompt(env, monkeypatch):
+    from mrstat import estimate as em
+
+    cfg, an, gl = env
+    est = Estimator(cfg, an.db, gl, FakeLLM([GOOD]))
+    h1 = est.prepare(1, 1).input_hash("m")
+    monkeypatch.setattr(em, "SYSTEM_PROMPT", em.SYSTEM_PROMPT + " Be brief.")
+    assert est.prepare(1, 1).input_hash("m") != h1

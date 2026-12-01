@@ -103,10 +103,12 @@ def cmd_estimate(cfg: Config, args) -> int:
     from mrstat import report
     from mrstat.estimate import Estimator, format_dry_run, format_estimate
 
-    if args.missing:
-        return _estimate_missing(cfg, args)
+    if args.missing and args.outdated:
+        raise SystemExit("mrstat estimate: use either --missing or --outdated")
+    if args.missing or args.outdated:
+        return _estimate_batch(cfg, args)
     if not args.ref:
-        raise SystemExit("mrstat estimate: give an MR (URL, group/project!IID) or --missing")
+        raise SystemExit("mrstat estimate: give an MR (URL, group/project!IID), --missing or --outdated")
     project, iid = parse_mr_ref(args.ref, args.iid)
     an = build(cfg, no_jira=args.no_jira)
     pid, iid = an.analyze_mr(project, iid, with_jira=not args.no_jira)
@@ -140,24 +142,44 @@ def cmd_estimate(cfg: Config, args) -> int:
     return 0
 
 
-def _estimate_missing(cfg: Config, args) -> int:
-    """Estimate all MRs in the database that have no estimate from the current model and
-    prompt version. No GitLab re-sync; only the diffs are fetched."""
+def _estimate_batch(cfg: Config, args) -> int:
+    """--missing: MRs in the database without an estimate from the current model and prompt
+    version. --outdated: MRs whose estimate was made from a different input than the current
+    heuristics produce. No GitLab re-sync; only the diffs are fetched."""
     import time
+    from collections import Counter
 
     from mrstat.estimate import Estimator
     from mrstat.llm_client import LLMClient
 
-    if args.ref or args.dry_run or args.force:
-        raise SystemExit("mrstat estimate --missing: no MR, --dry-run or --force allowed")
+    mode = "--missing" if args.missing else "--outdated"
+    if args.ref or args.force or (args.dry_run and args.missing):
+        raise SystemExit(f"mrstat estimate {mode}: no MR or --force allowed"
+                         + ("" if args.outdated else ", and no --dry-run"))
     t0 = time.monotonic()
     progress = make_progress(args.progress)
     an = build(cfg, need_jira=False, no_jira=True)
     est = Estimator(cfg, an.db, an.gl, LLMClient(cfg.llm))
-    targets = est.missing(iso(parse_date_arg(args.since)) if args.since else None,
-                          iso(parse_date_arg(args.until)) if args.until else None)
-    if args.limit:
-        targets = targets[:args.limit]
+    since = iso(parse_date_arg(args.since)) if args.since else None
+    until = iso(parse_date_arg(args.until)) if args.until else None
+    if args.missing:
+        targets = est.missing(since, until)[:args.limit or None]
+    else:
+        found, check_failed = est.outdated(since, until, args.limit, progress)
+        reasons = Counter(r for *_, rs in found for r in rs)
+        print(f"{len(found)} outdated estimate(s) ({est.llm.model}), {len(check_failed)} check(s) failed")
+        for r, n in reasons.most_common():
+            print(f"  {n:6d}  {r}")
+        for pid, iid, err in check_failed:
+            print(f"  CHECK FAILED {pid}!{iid}: {err}")
+        if args.dry_run:
+            for pid, iid, rs in found[:50]:
+                print(f"  {pid}!{iid}: {'; '.join(rs)}")
+            if len(found) > 50:
+                print(f"  ... and {len(found) - 50} more")
+            print("dry run - nothing re-estimated" + (f"; run without --dry-run to re-estimate {len(found)} MR(s)" if found else ""))
+            return 0
+        targets = [(pid, iid) for pid, iid, _ in found]
     run = est.run(targets, progress)
     print(f"LLM estimates ({est.llm.model}): {run.summary()}, {time.monotonic() - t0:.0f}s")
     for pid, iid, err in run.failed:
@@ -254,9 +276,11 @@ def cmd_report(cfg: Config, args) -> int:
                  round(r["jira_hours"], 2)] for r in rows]
     else:
         rows = queries.mr_list(db, since, until, limit=100000)
-        header = ["project", "iid", "merged_at", "hours", "days", "llm_hours", "issues", "title"]
+        header = ["project", "iid", "merged_at", "hours", "days", "llm_hours", "llm_mechanical",
+                  "issues", "title"]
         data = [[r["project_path"], r["iid"], r["merged_at"], round(r["hours"], 2), round(r["hours"] / hpd, 2),
-                 "" if r["llm_hours"] is None else round(r["llm_hours"], 2), r["issues"], r["title"]]
+                 "" if r["llm_hours"] is None else round(r["llm_hours"], 2),
+                 "" if r["llm_mechanical"] is None else r["llm_mechanical"], r["issues"], r["title"]]
                 for r in rows]
     if args.csv:
         with open(args.csv, "w", newline="", encoding="utf-8") as fh:
@@ -317,9 +341,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--missing", action="store_true",
                    help="estimate all MRs in the DB without an estimate from the current model "
                         "and prompt version (no GitLab re-sync)")
-    p.add_argument("--since", help="with --missing: only MRs merged/updated since this date")
-    p.add_argument("--until", help="with --missing: only MRs merged/updated before this date")
-    p.add_argument("--limit", type=int, help="with --missing: at most this many MRs (newest first)")
+    p.add_argument("--outdated", action="store_true",
+                   help="re-estimate MRs whose input changed since their estimate (new heuristics, "
+                        "prompt, settings, diff or ticket text); with --dry-run only list them and why")
+    p.add_argument("--since", help="with --missing/--outdated: only MRs merged/updated since this date")
+    p.add_argument("--until", help="with --missing/--outdated: only MRs merged/updated before this date")
+    p.add_argument("--limit", type=int, help="with --missing/--outdated: at most this many MRs (newest first)")
     p.add_argument("--progress", choices=["auto", "bar", "lines", "none"], default="auto")
     p.add_argument("--dry-run", action="store_true", help="build the input, send nothing")
     p.add_argument("--dump-prompt", metavar="FILE", help="with --dry-run: write the exact prompt to FILE")

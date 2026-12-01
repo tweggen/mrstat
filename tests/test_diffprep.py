@@ -54,3 +54,42 @@ def test_categories_and_language_rules():
     assert is_comment("# note", "python") and not is_comment("# not a comment", "c")
     assert is_import("#include <vector>", "cpp") and is_import("from a import b", "python")
     assert not is_import("important = 1", "python")
+
+
+def test_identifier_rename_across_files_becomes_marker():
+    a = d("@@ -1,4 +1,4 @@ class Orders:",
+          "-    total = calcSum(items)", "-    log(calcSum(extra))",
+          "+    total = computeSum(items)", "+    log(computeSum(extra))",
+          " done = True",
+          "-    if limit < 3: x = 1", "+    if limit <= 3: x = 1")  # real change, not a rename
+    b = d("@@ -5,2 +5,3 @@ def report():", "-    r = calcSum(rows)", "+    r = computeSum(rows)",
+          "+    print(r)",
+          "-    flag = true", "+    flag = false")  # literal change, never a rename
+    fa, fb = clean([("a.py", "modified", a), ("b.py", "modified", b)], CleanOptions())
+    assert "~ [2 line pairs only rename: calcSum -> computeSum]" in fa.render()
+    assert "calcSum(items)" not in fa.render() and "+    if limit <= 3: x = 1" in fa.render()
+    assert "~ [1 line pair only rename: calcSum -> computeSum]" in fb.render()
+    assert "+    print(r)" in fb.render() and "+    flag = false" in fb.render()
+    assert (fa.facts.renamed, fb.facts.renamed) == (4, 2)
+    assert fa.facts.rename_subs[("calcSum", "computeSum")] == 2
+    assert "renamed" in facts_line(fa.facts)
+
+
+def test_rare_substitution_is_not_a_rename():
+    diff = d("@@ -1,2 +1,2 @@", "-    a = getFirst(x)", "-    b = getFirst(y)",
+             "+    a = getLast(x)", "+    b = getLast(y)")  # only 2 pairs < min_rename_lines=3
+    f = clean([("m.py", "modified", diff)], CleanOptions())[0]
+    assert f.facts.renamed == 0 and "+    a = getLast(x)" in f.render()
+    f = clean([("m.py", "modified", diff)], CleanOptions(min_rename_lines=2))[0]
+    assert f.facts.renamed == 4
+
+
+def test_applied_heuristics_only_lists_what_changed_input():
+    from mrstat.diffprep import HEURISTICS, applied_heuristics
+
+    diff = d("@@ -1,5 +1,5 @@", " a = 1", " b = 2", " c = 3", "-x = 1", "+x = 2", " d = 4")
+    f = clean([("m.py", "modified", diff)], CleanOptions())[0]
+    assert applied_heuristics([f.facts]) == {"context": HEURISTICS["context"]}
+    diff = d("@@ -1,2 +1,2 @@", "-x = 1", "+x  =  1", "-y = 1", "+y = 2")
+    f = clean([("m.py", "modified", diff)], CleanOptions())[0]
+    assert applied_heuristics([f.facts], excluded=True) == {"exclude": 1, "whitespace": 1}

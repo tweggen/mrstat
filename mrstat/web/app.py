@@ -79,6 +79,7 @@ def create_app(cfg: Config, analyzer_factory=None, sync_status: dict | None = No
             llm = dict(est)
             llm["breakdown"] = json.loads(llm["breakdown"] or "{}")
             llm["complexity"] = json.loads(llm["complexity"] or "[]")
+            llm["pipeline"] = json.loads(llm["pipeline"]) if llm.get("pipeline") else None
         return render(request, "mr.html", d=detail, cmp=cmp, expand=expand, llm=llm)
 
     @app.get("/issue/{key}", response_class=HTMLResponse)

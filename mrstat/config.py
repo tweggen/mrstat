@@ -113,6 +113,11 @@ class LLMConfig:
     clean_diff: bool = True
     detect_moves: bool = True
     min_move_block: int = 3  # substantial lines (>= 8 non-blank chars) for a block to count as moved
+    detect_renames: bool = True
+    min_rename_lines: int = 3  # an identifier substitution must recur in this many line pairs
+    # an MR counts as mechanical refactoring if at most this share of its changed lines
+    # (in files whose diff is sent) remains after cleanup
+    mechanical_threshold: float = 0.10
     strip_whitespace_changes: bool = True
     strip_comments: bool = True
     strip_imports: bool = True

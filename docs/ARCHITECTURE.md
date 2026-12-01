@@ -63,6 +63,12 @@ A mid-sized department develops enterprise software with **self-hosted GitLab** 
 * **The LLM is configurable via the OpenAI-compatible API** (gateway, Azure OpenAI,
   Ollama, vLLM, …). Small local models (e.g. `gemma3:12b` via Ollama) must be supported,
   hence deterministic preprocessing and context-window checks.
+* **No raw diffs in the database:** it would duplicate source code into the SQLite file.
+  Diffs are re-fetched from GitLab on demand (`estimate --outdated`).
+* **Each estimate records only the heuristics that changed its input**, with versions;
+  the input hash, not the version, decides whether re-estimation is needed.
+* **Mechanical refactorings are flagged, not skipped:** they are still estimated so
+  they can be filtered in the statistics.
 
 ## 3. Architecture overview
 
@@ -136,9 +142,18 @@ advances only if no MR failed.
    GitLab `generated_file`/`too_large`, deleted files. Excluded files are listed, not sent.
 3. **Clean** (`diffprep.clean`, deterministic): whitespace-only pairs and blank lines,
    moved blocks (≥ `min_move_block` substantial lines, across or within files, re-indent
-   tolerant) → `~ [N lines moved to/from X]` markers, comment-only and import lines,
+   tolerant) → `~ [N lines moved to/from X]` markers, identifier renames (line pairs in
+   a change block that differ only by identifier substitutions recurring in ≥
+   `min_rename_lines` pairs across the MR; keywords/types/literals excluded) →
+   `~ [N line pairs only rename: a -> b]` markers, comment-only and import lines,
    context trimmed to `context_lines`. Per-file **facts** (category, language, raw/shown
-   counts, noise counts, functions from `@@` headers) form a table in the prompt.
+   counts, noise counts, functions from `@@` headers) form a table in the prompt, plus a
+   **mechanical share** line (moved + renamed + whitespace vs. raw changed lines of the
+   cleaned files). `residual_share` = shown / raw; ≤ `mechanical_threshold` → the MR is
+   flagged `mechanical` (still estimated; filterable in statistics).
+   Each heuristic has a version in `diffprep.HEURISTICS`; `applied_heuristics()` returns
+   the versions of only those that changed this MR's input, stored as `pipeline`.
+   **Bump a heuristic's version when its behaviour changes.**
 4. **Size:** above `max_input_chars` → `large_mr_strategy`: `summarize` (chunks of
    `chunk_chars`, one summary call each, then the estimate from summaries), `truncate`
    (with visible markers) or `skip`. Never cut silently.
@@ -146,8 +161,14 @@ advances only if no MR failed.
    (`json_schema` | `json_object` | `none`); tolerant JSON parsing; one retry on an
    invalid answer. Truncation is flagged if the server counts far fewer prompt tokens than
    chars/7.
-6. **Store:** `llm_estimates` keyed by MR, model, `PROMPT_VERSION`, input hash. The same
-   input isn't re-estimated unless `--force`. `Estimator.run()` processes a batch and
+6. **Store:** `llm_estimates` keyed by MR, model, `PROMPT_VERSION`, input hash (hash of
+   every message that would be sent, system prompts included). The same input isn't
+   re-estimated unless `--force`. "Latest estimate" = newest `created_at`, ties broken
+   by `rowid`. `Estimator.outdated()` re-prepares every estimated MR (diff re-fetched on
+   demand, diffs are deliberately not stored in the DB) and lists those whose input hash
+   differs, with reasons derived from `pipeline`, prompt version and strategy
+   (`estimate --outdated [--dry-run]`). The hash decides; a version bump without changed
+   output costs nothing. `Estimator.run()` processes a batch and
    counts new / unchanged / skipped / failed; `Estimator.missing()` lists MRs without an
    estimate for the current model and `PROMPT_VERSION` (DB only). `sync --llm`,
    `serve --llm` and `estimate --missing` estimate the run's MRs plus the missing ones,
@@ -194,7 +215,7 @@ authentication (run it behind a proxy/SSO). The serve command can run incrementa
 | `issues` | Jira issue fields incl. description, own/aggregate time spent and estimates, story points, `found`, `fetched_at` |
 | `issue_links` | normalised parent→child edges with relation and `discovered_by` |
 | `worklogs` | Jira worklogs per person |
-| `llm_estimates` | LLM results (low/likely/high, breakdown, rationale, strategy, tokens, notes) per MR/model/prompt version/input hash |
+| `llm_estimates` | LLM results (low/likely/high, breakdown, rationale, strategy, tokens, notes, `pipeline` JSON of applied heuristic versions, `residual_share`, `mechanical`) per MR/model/prompt version/input hash |
 | `sync_state` | `last_sync_until` |
 
 Schema changes: add tables in `SCHEMA` (`CREATE … IF NOT EXISTS`); add columns to
@@ -228,7 +249,15 @@ databases, so never rename or drop columns.
 ## 8. Roadmap
 
 Done: commit effort, Jira closure and cluster comparison, sync, web UI, `mrstat test`, LLM
-estimate (holistic, OpenAI-compatible), diff cleanup + facts table, context check.
+estimate (holistic, OpenAI-compatible), diff cleanup + facts table, context check,
+rename detection, mechanical-refactoring flag, per-estimate heuristic versions and
+`estimate --outdated`.
+
+Decided against: storing raw MR diffs in the DB (would duplicate source code into the
+SQLite file); diffs are re-fetched on demand instead.
+
+Possible later: per-commit refactoring detection (needs one diff request per commit) to
+down-weight mechanical commits in the commit heuristic.
 
 Next (agreed order):
 

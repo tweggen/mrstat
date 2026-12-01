@@ -78,7 +78,12 @@ CREATE INDEX IF NOT EXISTS llm_estimates_mr ON llm_estimates(project_id, iid, cr
 """
 
 # columns added after the first release: (table, column, type)
-MIGRATIONS = [("issues", "description", "TEXT"), ("llm_estimates", "notes", "TEXT")]
+MIGRATIONS = [("issues", "description", "TEXT"), ("llm_estimates", "notes", "TEXT"),
+              # JSON {heuristic: version} of the heuristics that changed this estimate's input
+              ("llm_estimates", "pipeline", "TEXT"),
+              # share of changed lines left after cleanup; mechanical = share <= threshold
+              ("llm_estimates", "residual_share", "REAL"),
+              ("llm_estimates", "mechanical", "INTEGER")]
 
 
 @dataclass(frozen=True)
@@ -243,5 +248,5 @@ def insert_llm_estimate(conn, row: dict) -> None:
 
 def latest_llm_estimate(conn, project_id: int, iid: int):
     return conn.execute(
-        "SELECT * FROM llm_estimates WHERE project_id=? AND iid=? ORDER BY created_at DESC LIMIT 1",
+        "SELECT * FROM llm_estimates WHERE project_id=? AND iid=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
         (project_id, iid)).fetchone()

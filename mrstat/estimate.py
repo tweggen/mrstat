@@ -18,13 +18,14 @@ from dataclasses import dataclass, field
 from mrstat import db as dbm
 from mrstat.config import Config
 from mrstat.db import Database
-from mrstat.diffprep import CleanOptions, FileFacts, clean, facts_line, facts_summary
+from mrstat.diffprep import (CleanOptions, FileFacts, applied_heuristics, clean, facts_line,
+                             facts_summary)
 from mrstat.llm_client import LLMClient, LLMError, parse_json_object
 from mrstat.timeutil import iso, utcnow
 
 log = logging.getLogger(__name__)
 
-PROMPT_VERSION = "v2"  # v2: cleaned diff + facts table
+PROMPT_VERSION = "v3"  # v2: cleaned diff + facts table; v3: rename markers, mechanical share
 
 BREAKDOWN_KEYS = ["implementation", "tests", "refactoring", "config_infra", "other"]
 
@@ -54,10 +55,12 @@ You receive the task description (merge request text and the linked tickets), a 
 changed files, and the combined diff of the final change (target branch -> merged result).
 
 The diff has been cleaned automatically: whitespace-only changes, comment-only lines and \
-import/include lines are removed, and moved code is shown as a single line \
-"~ [N lines moved to/from ...]". Context is reduced to one line around each change; "@@ name" \
+import/include lines are removed, moved code is shown as a single line \
+"~ [N lines moved to/from ...]", and lines that only rename identifiers are shown as \
+"~ [N line pairs only rename: old -> new]". Context is reduced to one line around each change; "@@ name" \
 lines name the function or section a change is in. The file table shows, per file, the \
-category, the raw size, what is still shown, and what was removed as noise. Some files are \
+category, the raw size, what is still shown, and what was removed as noise; the \
+"mechanical share" line says how much of the change is moves, renames and whitespace. Some files are \
 listed but not shown at all (generated, lock files, binaries, deleted files); treat them as \
 near-zero effort unless the task clearly required hand-written work there.
 
@@ -99,6 +102,32 @@ class FileEntry:
     diff: str
     excluded: str | None = None  # reason, or None if the diff is sent
     facts: FileFacts | None = None
+    cleaned: bool = False  # diff went through the cleanup (i.e. was meant to be sent)
+
+
+@dataclass
+class ChangeStats:
+    """Changed lines of the files whose diff goes through the cleanup."""
+    raw: int = 0
+    shown: int = 0
+    mechanical: int = 0  # moved + renamed + whitespace
+
+    @property
+    def residual_share(self) -> float | None:
+        return self.shown / self.raw if self.raw else None
+
+    def is_mechanical(self, threshold: float) -> bool:
+        return self.raw > 0 and self.shown / self.raw <= threshold
+
+
+def change_stats(files: list[FileEntry]) -> ChangeStats:
+    st = ChangeStats()
+    for f in files:
+        if f.cleaned and f.facts:
+            st.raw += f.facts.raw_added + f.facts.raw_deleted
+            st.shown += f.facts.added + f.facts.deleted
+            st.mechanical += f.facts.mechanical
+    return st
 
 
 @dataclass
@@ -110,6 +139,9 @@ class PreparedInput:
     strategy: str  # full | summarize | truncate | skip
     chunks: list[str] = field(default_factory=list)  # diff chunks (summarize/truncate)
     notes: list[str] = field(default_factory=list)
+    pipeline: dict = field(default_factory=dict)  # heuristics that changed the input: {name: version}
+    stats: ChangeStats = field(default_factory=ChangeStats)
+    mechanical: bool = False
 
     @property
     def included(self) -> list[FileEntry]:
@@ -119,10 +151,25 @@ class PreparedInput:
     def diff_chars(self) -> int:
         return sum(len(_file_block(f)) for f in self.included)
 
+    def all_messages(self) -> list[dict]:
+        """Every message that would be sent (summary calls with their chunks, then the final
+        call with placeholder summaries)."""
+        if self.strategy == "skip":
+            return []
+        msgs = []
+        if self.strategy == "summarize":
+            for i in range(len(self.chunks)):
+                msgs += self.summary_messages(i)
+        return msgs + self.final_messages()
+
     def input_hash(self, model: str) -> str:
+        """Hash of the complete prompt (system prompts included), model and strategy, so the
+        cache stays correct even when a prompt change forgets to bump PROMPT_VERSION."""
         h = hashlib.sha256()
-        for part in (PROMPT_VERSION, model, self.strategy, self.header,
-                     *(_file_block(f) for f in self.included)):
+        parts = [PROMPT_VERSION, model, self.strategy]
+        for m in self.all_messages():
+            parts += [m["role"], m["content"]]
+        for part in parts:
             h.update(part.encode("utf-8", "replace"))
             h.update(b"\0")
         return h.hexdigest()
@@ -164,10 +211,12 @@ def apply_cleanup(files: list[FileEntry], cfg: Config) -> None:
     opts = CleanOptions(whitespace=on and lc.strip_whitespace_changes, moves=on and lc.detect_moves,
                         min_move_block=lc.min_move_block, comments=on and lc.strip_comments,
                         imports=on and lc.strip_imports,
-                        context_lines=lc.context_lines if on else 1_000_000)
+                        context_lines=lc.context_lines if on else 1_000_000,
+                        renames=on and lc.detect_renames, min_rename_lines=lc.min_rename_lines)
     sent = [f for f in files if not f.excluded]
     for f, c in zip(sent, clean([(f.path, f.status, f.diff) for f in sent], opts)):
         f.facts = c.facts
+        f.cleaned = True
         f.diff = c.render()
         if not c.hunks:
             f.excluded = "only whitespace/comment/import changes"
@@ -247,6 +296,12 @@ def build_header(mr: dict, tickets: list[dict], files: list[FileEntry], cfg: Con
             lines.append("")
     facts = [f.facts for f in files if f.facts]
     lines.append(f"# Changed files: {facts_summary(facts)}")
+    st = change_stats(files)
+    if st.raw:
+        lines.append(f"Mechanical share: {st.mechanical} of {st.raw} changed lines in the shown files "
+                     f"are moved code, renames or whitespace; {st.shown} remain in the diff"
+                     + (" - this looks like a mechanical refactoring."
+                        if st.is_mechanical(cfg.llm.mechanical_threshold) else "."))
     for f in files:
         lines.append(facts_line(f.facts, f.excluded) if f.facts else
                      f"{f.path} | {f.status} | +{f.added} -{f.deleted}"
@@ -290,6 +345,7 @@ class Estimator:
     def __init__(self, cfg: Config, db: Database, gitlab, llm: LLMClient | None = None):
         self.cfg, self.db, self.gl, self.llm = cfg, db, gitlab, llm
         self.last_outcome = ""  # "new" | "cached" | "skipped" after estimate()
+        self._prepared: dict[tuple[int, int], PreparedInput] = {}  # from outdated(), used once
 
     def missing(self, since: str | None = None, until: str | None = None) -> list[tuple[int, int]]:
         """MRs in the database without an estimate from the current model and prompt version
@@ -304,6 +360,46 @@ class Estimator:
         sql += " ORDER BY COALESCE(m.merged_at, m.updated_at) DESC"
         with self.db.connect() as conn:
             return [(r[0], r[1]) for r in conn.execute(sql, params)]
+
+    def outdated(self, since: str | None = None, until: str | None = None, limit: int | None = None,
+                 progress=None) -> tuple[list[tuple[int, int, list[str]]], list[tuple[int, int, str]]]:
+        """MRs whose current estimate (this model) was made from a different input than the
+        current pipeline produces now. Fetches each MR's diff (no LLM call). Returns
+        ([(project_id, iid, reasons)], [(project_id, iid, error)]); the prepared inputs are
+        kept, so a following run() doesn't fetch them again."""
+        from mrstat.progress import Progress
+        from mrstat.queries import _window
+
+        progress = progress or Progress()
+        params: list = [self.llm.model if self.llm else ""]
+        sql = ("SELECT l.* FROM llm_estimates l JOIN mrs m ON m.project_id=l.project_id AND m.iid=l.iid "
+               "WHERE l.model=? AND l.rowid=(SELECT x.rowid FROM llm_estimates x "
+               "WHERE x.project_id=l.project_id AND x.iid=l.iid AND x.model=l.model "
+               "ORDER BY x.created_at DESC, x.rowid DESC LIMIT 1)")
+        sql += _window("COALESCE(m.merged_at, m.updated_at)", since, until, params)
+        sql += " ORDER BY COALESCE(m.merged_at, m.updated_at) DESC"
+        with self.db.connect() as conn:
+            rows = [dict(r) for r in conn.execute(sql, params)]
+        if limit:
+            rows = rows[:limit]
+        out, failed = [], []
+        progress.phase("check inputs", len(rows))
+        for row in rows:
+            key = (row["project_id"], row["iid"])
+            try:
+                prep = self.prepare(*key)
+            except Exception as exc:  # noqa: BLE001
+                failed.append((*key, str(exc)))
+                log.debug("preparing %s!%s failed", *key, exc_info=True)
+                progress.note(f"FAILED {key[0]}!{key[1]}: {exc}")
+                progress.advance()
+                continue
+            if prep.strategy != "skip" and prep.input_hash(self.llm.model) != row["input_hash"]:
+                self._prepared[key] = prep
+                out.append((*key, outdated_reasons(row, prep)))
+            progress.advance(f"{key[0]}!{key[1]} ({len(out)} outdated)")
+        progress.done()
+        return out, failed
 
     def run(self, targets, progress=None) -> EstimateRun:
         """Estimate each (project_id, iid); unchanged inputs are not sent again."""
@@ -338,6 +434,10 @@ class Estimator:
         apply_cleanup(files, self.cfg)
         header = build_header(dict(mr), tickets, files, self.cfg)
         prep = PreparedInput(project_id, iid, header, files, "full")
+        prep.pipeline = applied_heuristics([f.facts for f in files if f.cleaned and f.facts],
+                                           excluded=any(not f.cleaned for f in files))
+        prep.stats = change_stats(files)
+        prep.mechanical = prep.stats.is_mechanical(self.cfg.llm.mechanical_threshold)
 
         lc = self.cfg.llm
         total = len(header) + prep.diff_chars
@@ -369,7 +469,7 @@ class Estimator:
         if self.llm is None:
             raise ValueError("no LLM configured")
         self.last_outcome = ""
-        prep = self.prepare(project_id, iid)
+        prep = self._prepared.pop((project_id, iid), None) or self.prepare(project_id, iid)
         if prep.strategy == "skip":
             log.warning("%s!%s: %s", project_id, iid, "; ".join(prep.notes))
             self.last_outcome = "skipped"
@@ -432,11 +532,35 @@ class Estimator:
             "files_excluded": len(prep.files) - len(prep.included),
             "prompt_tokens": p_tok, "completion_tokens": c_tok, "calls": calls,
             "notes": "\n".join(notes) or None,
+            "pipeline": json.dumps(prep.pipeline, sort_keys=True),
+            "residual_share": prep.stats.residual_share,
+            "mechanical": int(prep.mechanical),
         }
         with self.db.connect() as conn:
             dbm.insert_llm_estimate(conn, row)
         self.last_outcome = "new"
         return row
+
+
+def outdated_reasons(row: dict, prep: PreparedInput) -> list[str]:
+    """Why a stored estimate's input differs from what would be sent now."""
+    reasons = []
+    if row.get("prompt_version") != PROMPT_VERSION:
+        reasons.append(f"prompt {row.get('prompt_version')} -> {PROMPT_VERSION}")
+    if row.get("pipeline") is None:
+        reasons.append("estimated before heuristics were recorded")
+    else:
+        old, new = json.loads(row["pipeline"]), prep.pipeline
+        for k in sorted(set(old) | set(new)):
+            if k not in old:
+                reasons.append(f"{k} now applies")
+            elif k not in new:
+                reasons.append(f"{k} no longer applies")
+            elif old[k] != new[k]:
+                reasons.append(f"{k} v{old[k]} -> v{new[k]}")
+    if row.get("strategy") and row["strategy"] != prep.strategy:
+        reasons.append(f"strategy {row['strategy']} -> {prep.strategy}")
+    return reasons or ["diff, ticket text or settings changed"]
 
 
 # Code and prose take roughly 3-4 characters per token. If the server reports far fewer prompt
@@ -481,10 +605,18 @@ def format_dry_run(prep: PreparedInput) -> str:
            f"  input: {chars} characters (~{chars // 4} tokens, rough estimate at 4 chars/token)"]
     facts = [f.facts for f in prep.files if f.facts]
     raw = sum(f.raw_added + f.raw_deleted for f in facts)
-    shown = sum(f.added + f.deleted for f in prep.included if f.facts)
-    noise = {k: sum(getattr(f, k) for f in facts) for k in ("moved", "whitespace", "comments", "imports")}
+    shown = sum(f.facts.added + f.facts.deleted for f in prep.included if f.facts)
+    noise = {k: sum(getattr(f, k) for f in facts)
+             for k in ("moved", "renamed", "whitespace", "comments", "imports")}
     out.append(f"  changed lines: {raw} raw, {shown} shown; removed as noise: "
                + ", ".join(f"{v} {k}" for k, v in noise.items()))
+    st = prep.stats
+    if st.raw:
+        out.append(f"  mechanical share: {st.mechanical} of {st.raw} lines, {st.shown} remain "
+                   f"({100 * st.residual_share:.0f}%)"
+                   + (" -> flagged as mechanical refactoring" if prep.mechanical else ""))
+    out.append("  heuristics applied: "
+               + (", ".join(f"{k} v{v}" for k, v in prep.pipeline.items()) or "none"))
     out += [f"  note: {n}" for n in prep.notes]
     out.append("")
     out.append("  Files not sent:")
@@ -508,5 +640,7 @@ def format_estimate(row: dict | None, hours_per_day: float) -> str:
         "    factors: " + ("; ".join(cf) or "-"),
         f"    rationale: {row['rationale']}",
         f"    tokens: {row['prompt_tokens']} in / {row['completion_tokens']} out, {row['calls']} call(s)",
+        *([f"    mechanical refactoring: only {100 * row['residual_share']:.0f}% of the changed "
+           f"lines remain after cleanup"] if row.get("mechanical") else []),
         *([f"    WARNING: {n}" for n in (row.get("notes") or "").splitlines() if "truncated" in n]),
     ])

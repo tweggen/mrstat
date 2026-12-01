@@ -71,20 +71,34 @@ with a breakdown and rationale).
   * whitespace-only changes and added/removed blank lines are dropped,
   * moved code (blocks of at least 3 substantial lines removed in one place and added
     elsewhere, also re-indented) becomes one line `~ [N lines moved to/from ...]`,
+  * "rename symbol" refactorings: line pairs that differ only by identifier substitutions
+    recurring in at least 3 pairs across the MR (`fooBar` → `fooBaz`) become one line
+    `~ [N line pairs only rename: fooBar -> fooBaz]` per block. Substitutions of
+    keywords, types and literals (`true`/`false`, `int`/`long`, `min`/`max`, ...) are
+    never treated as renames,
   * comment-only and import/include lines are dropped,
   * context is reduced to 1 line, and `@@ name` lines say which function a change is in.
 
   Nothing disappears from view: a **facts table** lists, per file, the category (code,
   test, config, docs), language, raw size, what is still shown, and what was removed as
   noise. Each setting can be switched off in `[llm]`.
+* **Mechanical refactoring flag:** the share of changed lines that remain after removing
+  moves, renames and whitespace is stored with each estimate. If at most 10% remain
+  (`mechanical_threshold`), the MR is flagged as mechanical refactoring. It is still
+  estimated, but you can filter these MRs out of the statistics (web UI shows "mech.",
+  CSV column `llm_mechanical`). The model is told the mechanical share as well.
+* **Recorded heuristics:** each estimate records which cleanup heuristics actually changed
+  its input, with their version (`exclude`, `whitespace`, `moves`, `renames`, `comments`,
+  `imports`, `context`). The MR page shows them.
 * **Truncation warning:** if the server reports far fewer prompt tokens than the prompt
   should have, the estimate is flagged as "input probably truncated" (typical for a local
   model whose context window is smaller than the prompt).
 * **Large MRs:** above `max_input_chars` the diff is summarized per file group first and
   the estimate is made from the summaries (`large_mr_strategy`). Nothing is cut silently;
   the stored estimate records the strategy used.
-* **Cached:** each estimate is stored with a hash of its input, model and prompt version,
-  and only recomputed when one of them changes (or with `--force`). Re-runs therefore
+* **Cached:** each estimate is stored with a hash of the complete prompt (system prompt
+  included), model and prompt version, and only recomputed when one of them changes (or
+  with `--force`). Re-runs therefore
   only call the LLM for MRs that are new, whose diff or ticket text changed, or after a
   model or prompt change. The run summary shows the split, e.g.
   `LLM estimates: 12 new, 388 unchanged, 0 skipped (too large), 0 failed`.
@@ -313,6 +327,27 @@ mrstat estimate --missing --since 2026-01-01 --limit 20   # try it on the 20 new
 fetched) and estimates those that have no estimate from the current model and prompt
 version. Run it after a plain `sync`, after switching models, or after an update that
 bumped the prompt version.
+
+After an update with new or changed heuristics, or after changing `[llm]` cleanup
+settings, find out what is affected before spending LLM time:
+
+```bash
+mrstat estimate --outdated --dry-run     # fetches the diffs, no LLM call
+mrstat estimate --outdated               # re-estimate exactly those MRs
+```
+
+`--outdated` rebuilds each estimated MR's input with the current code and settings and
+compares it with the input of its stored estimate. Only MRs whose input actually differs
+count, so a new heuristic that doesn't touch an MR causes no LLM call for it. The dry run
+groups them by reason:
+
+```
+37 outdated estimate(s) (gemma3:12b), 0 check(s) failed
+      31  renames now applies
+       6  diff, ticket text or settings changed
+```
+
+Old estimates are kept, so the correlation before and after a heuristic can be compared.
 
 ## Testing on Windows 11 with Git Bash
 

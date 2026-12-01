@@ -70,6 +70,9 @@ chunk_chars = 150000
 clean_diff = true
 detect_moves = true
 min_move_block = 3
+detect_renames = true                    # "rename symbol" refactorings -> one marker line
+min_rename_lines = 3                     # ... if the same rename recurs in >= 3 line pairs
+mechanical_threshold = 0.10              # flag MR as mechanical refactoring if <= 10% of changed lines remain
 strip_whitespace_changes = true
 strip_comments = true
 strip_imports = true

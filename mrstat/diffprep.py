@@ -7,11 +7,18 @@ Per MR (all files together):
 * moved code: runs of >= `min_move_block` substantial lines (>= 8 non-blank characters)
   that were removed in one place and added elsewhere (other file, or other part of the same
   file; re-indentation allowed) are replaced by one marker "~ [N lines moved to/from ...]"
+* renamed identifiers: a removed/added line pair that differs only by identifier
+  substitutions (fooBar -> fooBaz) which recur in >= `min_rename_lines` pairs across the MR
+  is replaced by one marker per change block "~ [N line pairs only rename: a -> b]"
 * comment-only and import/include lines are dropped (language by file extension)
 * context is reduced to `context_lines` lines around the remaining changes; hunks without
   remaining changes disappear
 
 Everything removed is counted, so the facts table still shows the full picture.
+
+`HEURISTICS` holds a version per heuristic. Bump a heuristic's version whenever its logic
+changes; estimates record the versions of the heuristics that changed their input
+(`applied_heuristics`), so `mrstat estimate --outdated` can tell what to redo and why.
 """
 
 from __future__ import annotations
@@ -20,6 +27,10 @@ import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
+
+# version per heuristic - bump when the heuristic's behaviour changes
+HEURISTICS = {"exclude": 1, "whitespace": 1, "moves": 1, "renames": 1, "comments": 1,
+              "imports": 1, "context": 1}
 
 # ----------------------------------------------------------------------- languages
 _LANG = {
@@ -118,7 +129,7 @@ class Line:
     kind: str  # " ", "+", "-"
     text: str
     keep: bool = True
-    reason: str | None = None  # whitespace | moved | comment | import
+    reason: str | None = None  # whitespace | moved | renamed | comment | import
     marker: str | None = None  # shown instead of this (dropped) line, e.g. a moved-block note
 
     @property
@@ -144,10 +155,18 @@ class FileFacts:
     deleted: int = 0
     moved: int = 0  # changed lines recognised as moved (both sides)
     whitespace: int = 0
+    renamed: int = 0  # changed lines that only rename identifiers (both sides)
     comments: int = 0
     imports: int = 0
+    context_trimmed: int = 0  # context lines not shown
     hunks: int = 0  # hunks with remaining changes
     functions: list[str] = field(default_factory=list)
+    rename_subs: Counter = field(default_factory=Counter)  # (old, new) -> line pairs
+
+    @property
+    def mechanical(self) -> int:
+        """Changed lines recognised as mechanical (moved, renamed, whitespace)."""
+        return self.moved + self.renamed + self.whitespace
 
 
 @dataclass
@@ -199,6 +218,8 @@ class CleanOptions:
     comments: bool = True
     imports: bool = True
     context_lines: int = 1
+    renames: bool = True
+    min_rename_lines: int = 3
 
 
 def _mark_whitespace(hunk: Hunk) -> None:
@@ -272,13 +293,100 @@ def _apply_move(path, hunk, stretch, kind, other_index, min_block) -> None:
     hunk.lines[stretch[0]].marker = f"~ [{len(stretch)} lines {verb} {target}]"
 
 
-def _trim_context(hunk: Hunk, n: int) -> None:
+_TOKEN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|\d+(?:\.\d+)?|\S")
+_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*$")
+# substitutions between these are semantic changes, not renames
+_NOT_RENAME = {
+    "true", "false", "True", "False", "TRUE", "FALSE", "null", "None", "nil", "nullptr",
+    "undefined", "public", "private", "protected", "internal", "static", "final", "const",
+    "readonly", "volatile", "virtual", "override", "abstract", "var", "let", "val",
+    "int", "long", "short", "byte", "float", "double", "decimal", "bool", "boolean", "char",
+    "string", "String", "void", "auto", "unsigned", "signed", "and", "or", "not", "is", "in",
+    "if", "else", "elif", "while", "for", "foreach", "return", "break", "continue", "async",
+    "await", "yield", "throw", "throws", "try", "catch", "finally", "new", "delete", "this",
+    "self", "super", "class", "struct", "interface", "enum", "min", "max", "Min", "Max",
+}
+
+
+def rename_subs(old: str, new: str) -> frozenset | None:
+    """Identifier substitutions that turn `old` into `new`, or None if the lines differ in
+    anything else (other tokens, token count, keywords/literals)."""
+    a, b = _TOKEN.findall(old), _TOKEN.findall(new)
+    if len(a) != len(b):
+        return None
+    subs = set()
+    for x, y in zip(a, b):
+        if x == y:
+            continue
+        if not (_IDENT.match(x) and _IDENT.match(y)) or x in _NOT_RENAME or y in _NOT_RENAME:
+            return None
+        subs.add((x, y))
+    return frozenset(subs) or None
+
+
+def _change_blocks(hunk: Hunk):
+    """Maximal runs of +/- lines (context ends a run)."""
+    block: list[int] = []
+    for i, ln in enumerate(hunk.lines):
+        if ln.kind in "+-":
+            block.append(i)
+        elif block:
+            yield block
+            block = []
+    if block:
+        yield block
+
+
+def _mark_renames(files: list[list[Hunk]], min_lines: int, window: int = 50) -> list[Counter]:
+    """Pair removed/added lines per change block (in order) that differ only by identifier
+    substitutions; substitutions that recur in >= min_lines pairs across the MR count as
+    renames. Returns per file: Counter((old, new) -> pairs)."""
+    candidates = []  # (file index, hunk, block, removed idx, added idx, subs)
+    counts: Counter = Counter()
+    for fi, hunks in enumerate(files):
+        for h in hunks:
+            for block in _change_blocks(h):
+                removed = [i for i in block if h.lines[i].kind == "-" and h.lines[i].keep]
+                added = [i for i in block if h.lines[i].kind == "+" and h.lines[i].keep]
+                start = 0
+                for r in removed:
+                    for k in range(start, min(len(added), start + window)):
+                        subs = rename_subs(h.lines[r].text, h.lines[added[k]].text)
+                        if subs:
+                            candidates.append((fi, h, tuple(block), r, added[k], subs))
+                            counts.update(subs)
+                            start = k + 1
+                            break
+    accepted = {s for s, n in counts.items() if n >= min_lines}
+    per_file = [Counter() for _ in files]
+    per_block: dict[tuple, list] = defaultdict(list)
+    for fi, h, block, r, a, subs in candidates:
+        if subs <= accepted:
+            for i in (r, a):
+                h.lines[i].keep, h.lines[i].reason = False, "renamed"
+            per_file[fi].update(subs)
+            per_block[(id(h), block)].append((h, r, a, subs))
+    for pairs in per_block.values():
+        h = pairs[0][0]
+        first = min(min(r, a) for _, r, a, _ in pairs)
+        names = sorted({s for *_, subs in pairs for s in subs})
+        shown = ", ".join(f"{x} -> {y}" for x, y in names[:3]) + (", ..." if len(names) > 3 else "")
+        n = len(pairs)
+        h.lines[first].marker = f"~ [{n} line pair{'s' if n != 1 else ''} only rename: {shown}]"
+    return per_file
+
+
+def _trim_context(hunk: Hunk, n: int) -> int:
+    """Keep n context lines around changes; returns the number of context lines dropped."""
     # distances count only lines that remain visible (dropped noise lines collapse)
     seq = [ln for ln in hunk.lines if ln.kind == " " or ln.visible]
     anchors = [i for i, ln in enumerate(seq) if ln.kind in "+-"]
+    dropped = 0
     for i, ln in enumerate(seq):
         if ln.kind == " ":
             ln.keep = any(abs(i - a) <= n for a in anchors)
+            dropped += not ln.keep
+    return dropped
 
 
 def clean(entries: list[tuple[str, str, str]], opts: CleanOptions) -> list[CleanFile]:
@@ -306,8 +414,12 @@ def clean(entries: list[tuple[str, str, str]], opts: CleanOptions) -> list[Clean
 
     if opts.moves:
         _mark_moves([(p, h) for p, _, h in parsed], opts.min_move_block)
+    if opts.renames:
+        for f, subs in zip(facts, _mark_renames([h for _, _, h in parsed], opts.min_rename_lines)):
+            f.rename_subs = subs
 
-    counter = {"whitespace": "whitespace", "moved": "moved", "comment": "comments", "import": "imports"}
+    counter = {"whitespace": "whitespace", "moved": "moved", "renamed": "renamed",
+               "comment": "comments", "import": "imports"}
     out = []
     for f, (path, status, hunks) in zip(facts, parsed):
         kept_hunks = []
@@ -321,7 +433,7 @@ def clean(entries: list[tuple[str, str, str]], opts: CleanOptions) -> list[Clean
                 elif ln.kind == "-":
                     f.deleted += 1
             if any(ln.kind in "+-" and ln.visible for ln in h.lines):
-                _trim_context(h, opts.context_lines)
+                f.context_trimmed += _trim_context(h, opts.context_lines)
                 kept_hunks.append(h)
                 if h.section and h.section not in f.functions:
                     f.functions.append(h.section)
@@ -330,22 +442,48 @@ def clean(entries: list[tuple[str, str, str]], opts: CleanOptions) -> list[Clean
     return out
 
 
+def applied_heuristics(files: list[FileFacts], excluded: bool = False) -> dict[str, int]:
+    """Versions of the heuristics that actually changed the input of these files."""
+    used = {"exclude": excluded,
+            "whitespace": any(f.whitespace for f in files),
+            "moves": any(f.moved for f in files),
+            "renames": any(f.renamed for f in files),
+            "comments": any(f.comments for f in files),
+            "imports": any(f.imports for f in files),
+            "context": any(f.context_trimmed for f in files)}
+    return {k: HEURISTICS[k] for k, on in used.items() if on}
+
+
 # ----------------------------------------------------------------------- facts table
+def rename_summary(files: list[FileFacts], top: int = 5) -> str:
+    pairs: Counter = Counter()
+    nfiles: Counter = Counter()
+    for f in files:
+        pairs.update(f.rename_subs)
+        nfiles.update(f.rename_subs.keys())
+    return "; ".join(f"{x} -> {y} ({n} line pair{'s' if n != 1 else ''}, {nfiles[(x, y)]} file{'s' if nfiles[(x, y)] != 1 else ''})"
+                     for (x, y), n in pairs.most_common(top))
+
+
 def facts_summary(files: list[FileFacts]) -> str:
     by_cat: dict[str, list[int]] = defaultdict(lambda: [0, 0])
     for f in files:
         by_cat[f.category][0] += f.raw_added
         by_cat[f.category][1] += f.raw_deleted
     moved = sum(f.moved for f in files)
+    renamed = sum(f.renamed for f in files)
     dirs = {PurePosixPath(f.path).parts[0] if len(PurePosixPath(f.path).parts) > 1 else "." for f in files}
     cats = ", ".join(f"{c} +{a} -{d}" for c, (a, d) in sorted(by_cat.items()))
-    return (f"{len(files)} files ({cats}); {moved} changed lines are moved code; "
-            f"spread over {len(dirs)} top-level director{'y' if len(dirs) == 1 else 'ies'}")
+    out = f"{len(files)} files ({cats}); {moved} changed lines are moved code; "
+    if renamed:
+        out += f"{renamed} changed lines only rename identifiers ({rename_summary(files)}); "
+    return out + f"spread over {len(dirs)} top-level director{'y' if len(dirs) == 1 else 'ies'}"
 
 
 def facts_line(f: FileFacts, excluded: str | None = None) -> str:
-    noise = [f"{n} {label}" for n, label in ((f.moved, "moved"), (f.whitespace, "whitespace"),
-                                             (f.comments, "comment"), (f.imports, "import")) if n]
+    noise = [f"{n} {label}" for n, label in ((f.moved, "moved"), (f.renamed, "renamed"),
+                                             (f.whitespace, "whitespace"), (f.comments, "comment"),
+                                             (f.imports, "import")) if n]
     parts = [f"{f.path}", f"[{f.category}{', ' + f.language if f.language else ''}, {f.status}]",
              f"raw +{f.raw_added} -{f.raw_deleted}"]
     if excluded:

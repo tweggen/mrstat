@@ -25,10 +25,13 @@
   <div class="tile"><div class="v">{{ llm.confidence }}</div><div class="l">confidence</div></div>
   <div class="tile"><div class="v">{{ '%.1f'|format(total) }} h</div><div class="l">commit heuristic, for comparison</div></div>
 </div>
+{% if llm.mechanical %}<p class="warn">Mechanical refactoring: only {{ '%.0f'|format(100 * llm.residual_share) }}% of the changed lines remain after removing moves, renames and whitespace.</p>{% endif %}
 <p>{{ llm.rationale }}</p>
 <p class="muted">Breakdown: {% for k, v in llm.breakdown.items() %}{{ k }} {{ '%.1f'|format(v) }} h{% if not loop.last %} · {% endif %}{% endfor %}
 {% if llm.complexity %}<br>Factors: {{ llm.complexity|join('; ') }}{% endif %}
-<br>{{ llm.model }} · prompt {{ llm.prompt_version }} · {{ llm.strategy }} · {{ llm.files_included }} files sent, {{ llm.files_excluded }} listed only · {{ llm.created_at }}</p>
+<br>{{ llm.model }} · prompt {{ llm.prompt_version }} · {{ llm.strategy }} · {{ llm.files_included }} files sent, {{ llm.files_excluded }} listed only · {{ llm.created_at }}
+{% if llm.residual_share is not none %}<br>Remaining after cleanup: {{ '%.0f'|format(100 * llm.residual_share) }}% of the changed lines{% endif %}
+{% if llm.pipeline is not none %}<br>Heuristics applied: {% for k, v in llm.pipeline.items() %}{{ k }} v{{ v }}{% if not loop.last %}, {% endif %}{% else %}none{% endfor %}{% endif %}</p>
 {% endif %}
 
 {% if cmp %}

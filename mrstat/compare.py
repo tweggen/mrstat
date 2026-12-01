@@ -161,7 +161,7 @@ def compare(db: Database, cfg: Config, *, mrs=(), keys=(), expand: bool = True,
             row["hours"] = hours
             est = conn.execute(
                 "SELECT hours_low, hours_likely, hours_high FROM llm_estimates WHERE project_id=? AND iid=? "
-                "ORDER BY created_at DESC LIMIT 1", (pid, iid)).fetchone()
+                "ORDER BY created_at DESC, rowid DESC LIMIT 1", (pid, iid)).fetchone()
             row["llm_likely"] = est["hours_likely"] if est else None
             if est:
                 cmp.llm_mrs += 1
